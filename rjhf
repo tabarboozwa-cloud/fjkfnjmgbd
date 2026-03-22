@@ -1,0 +1,1246 @@
+-- ─────────────────────────────────────────────────────
+-- FORESTO HUNTING GAME — Script v2
+-- ESP (Animal + Player) · Aimbot · Chams
+-- W Scripter · Zero errors
+-- ─────────────────────────────────────────────────────
+
+-- ─────────────────────────────────────────────────────
+-- RAYFIELD
+-- ─────────────────────────────────────────────────────
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+-- ─────────────────────────────────────────────────────
+-- SERVICES
+-- ─────────────────────────────────────────────────────
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+local CoreGui          = game:GetService("CoreGui")
+local LocalPlayer      = Players.LocalPlayer
+
+-- ─────────────────────────────────────────────────────
+-- SETTINGS
+-- ─────────────────────────────────────────────────────
+local S = {
+    -- Aimbot
+    AnimalAimbot   = false,
+    PlayerAimbot   = false,
+    AimbotPriority = "Closest",
+    AimbotFOV      = 150,
+    AimbotSmooth   = 0.10,
+    AimbotPart     = "Head",
+    AimbotKey      = Enum.UserInputType.MouseButton2,
+    ShowFOV        = true,
+    WallCheck      = false,
+
+    -- Animal ESP
+    AnimalESP      = false,
+    ABoxes         = true,
+    ACorner        = false,
+    ANames         = true,
+    ADist          = true,
+    AHealth        = true,
+    ATracer        = false,
+    ATSrc          = "Bottom",
+    AColor         = Color3.fromRGB(255, 170, 0),
+
+    -- Player ESP
+    PlayerESP      = false,
+    PBoxes         = true,
+    PCorner        = false,
+    PNames         = true,
+    PDist          = true,
+    PHealth        = true,
+    PTracer        = false,
+    PTSrc          = "Bottom",
+    PColor         = Color3.fromRGB(220, 50, 50),
+
+    -- Shared
+    MaxDist        = 1500,
+    ESPRate        = 2,
+
+    -- Chams
+    AnimalChams    = false,
+    PlayerChams    = false,
+    ACFill         = Color3.fromRGB(255, 170, 0),
+    ACOut          = Color3.fromRGB(255, 255, 255),
+    PCFill         = Color3.fromRGB(220, 50, 50),
+    PCOut          = Color3.fromRGB(255, 255, 255),
+    CFillTrans     = 0.5,
+    COutTrans      = 0,
+    CDepth         = "AlwaysOnTop",
+
+    -- Hitbox Extender Settings
+    HitboxExtender = false,
+    HitboxTarget   = "Both", -- "Animals", "Players", "Both"
+    HitboxColor    = Color3.fromRGB(0, 255, 0),
+    HitboxTransparency = 0.5,
+    HitboxSize     = 2, -- Multiplier for hitbox size
+}
+
+-- ─────────────────────────────────────────────────────
+-- HELPERS
+-- ─────────────────────────────────────────────────────
+local function GetCam()      return Workspace.CurrentCamera end
+local function GetHum(m)     return m and m:FindFirstChildOfClass("Humanoid") end
+local function GetRoot(m)
+    return m and (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso") or m:FindFirstChild("UpperTorso"))
+end
+local function IsAlive(m)
+    local h = GetHum(m)
+    return h ~= nil and h.Health > 0
+end
+
+-- World → Screen.  Returns Vector2 screenPos, bool onScreen, number depth
+local function W2S(worldPos)
+    local cam = GetCam()
+    if not cam then return Vector2.new(0,0), false, -1 end
+    local ok, sp = pcall(function() return cam:WorldToViewportPoint(worldPos) end)
+    if not ok then return Vector2.new(0,0), false, -1 end
+    local sv = Vector2.new(sp.X, sp.Y)
+    local on = sp.X > 0 and sp.X < cam.ViewportSize.X
+           and sp.Y > 0 and sp.Y < cam.ViewportSize.Y
+    return sv, on, sp.Z
+end
+
+local function Mid()
+    local cam = GetCam()
+    return cam and Vector2.new(cam.ViewportSize.X/2, cam.ViewportSize.Y/2)
+        or Vector2.new(960, 540)
+end
+
+-- Bounding box: projects top/bottom of the character to screen
+-- Returns L,R,T,B,cx,worldPos  OR  nil if behind camera / off screen
+local function Bounds(model)
+    local root = GetRoot(model)
+    if not root then return nil end
+
+    local pos = root.Position
+    local hum = GetHum(model)
+
+    -- Use a fixed height estimate: HipHeight*2+2 or default 5 studs
+    -- HipHeight alone is unreliable (often 0 before fully loaded)
+    local hipH = hum and hum.HipHeight or 0
+    local charH = hipH > 0 and (hipH * 2 + 1.5) or 5.0
+
+    local top3 = pos + Vector3.new(0, charH * 0.6,  0)
+    local bot3 = pos - Vector3.new(0, charH * 0.35, 0)
+
+    local topV, topOn, topZ = W2S(top3)
+    local botV, botOn, botZ = W2S(bot3)
+
+    -- Both behind camera → skip
+    if topZ < 0 and botZ < 0 then return nil end
+
+    -- At least one point must project to a reasonable screen position
+    if not topOn and not botOn then
+        -- Try root directly as fallback
+        local rootV, rootOn, rootZ = W2S(pos)
+        if not rootOn or rootZ < 0 then return nil end
+        -- Synthesise a tiny box around the root screen point
+        topV = Vector2.new(rootV.X, rootV.Y - 30)
+        botV = Vector2.new(rootV.X, rootV.Y + 10)
+    elseif not topOn then
+        topV = Vector2.new(botV.X, botV.Y - 40)
+    elseif not botOn then
+        botV = Vector2.new(topV.X, topV.Y + 40)
+    end
+
+    local h  = math.abs(botV.Y - topV.Y)
+    if h < 4 then h = 40 end   -- minimum visible box height
+    local w  = math.max(h * 0.45, 18)
+    local cx = (topV.X + botV.X) / 2
+
+    return cx - w, cx + w, math.min(topV.Y, botV.Y), math.max(topV.Y, botV.Y), cx, pos
+end
+
+-- ─────────────────────────────────────────────────────
+-- FORESTO ANIMAL NAME MAP
+-- Exact display names for every animal in the game.
+-- Checked by substring match (case-insensitive).
+-- More specific entries listed first so they win.
+-- ─────────────────────────────────────────────────────
+local ANIMALS = {
+    -- specific variants first
+    {"albino crocodile",       "Albino Crocodile"},
+    {"albino_crocodile",       "Albino Crocodile"},
+    {"albinocroc",             "Albino Crocodile"},
+    {"colossal rattle snake",  "Colossal Rattle Snake"},
+    {"colossalrattlesnake",    "Colossal Rattle Snake"},
+    {"colossal_rattle",        "Colossal Rattle Snake"},
+    {"colossal rattle",        "Colossal Rattle Snake"},
+    {"colossal crab",          "Colossal Crab"},
+    {"colossalcrab",           "Colossal Crab"},
+    {"colossal_crab",          "Colossal Crab"},
+    {"huge scorpion",          "Huge Scorpion"},
+    {"hugescorpion",           "Huge Scorpion"},
+    {"huge_scorpion",          "Huge Scorpion"},
+    {"alpha scorpion",         "Alpha Scorpion"},
+    {"alphascorpion",          "Alpha Scorpion"},
+    {"alpha_scorpion",         "Alpha Scorpion"},
+    {"cave bear",              "Cave Bear"},
+    {"cavebear",               "Cave Bear"},
+    {"cave_bear",              "Cave Bear"},
+    {"snow fox",               "Snow Fox"},
+    {"snowfox",                "Snow Fox"},
+    {"snow_fox",               "Snow Fox"},
+    {"snow wolf",              "Snow Wolf"},
+    {"snowwolf",               "Snow Wolf"},
+    {"snow_wolf",              "Snow Wolf"},
+    {"titan frog",             "Titan Frog"},
+    {"titanfrog",              "Titan Frog"},
+    {"titan_frog",             "Titan Frog"},
+    {"sandy frog",             "Sandy Frog"},
+    {"sandyfrog",              "Sandy Frog"},
+    {"sandy_frog",             "Sandy Frog"},
+    {"desert bunny",           "Desert Bunny"},
+    {"desertbunny",            "Desert Bunny"},
+    {"desert_bunny",           "Desert Bunny"},
+    -- generic animals
+    {"rabbit",                 "Rabbit"},
+    {"bunny",                  "Rabbit"},
+    {"hare",                   "Rabbit"},
+    {"fox",                    "Fox"},
+    {"frog",                   "Frog"},
+    {"crocodile",              "Crocodile"},
+    {"croc",                   "Crocodile"},
+    {"ram",                    "Ram"},
+    {"boar",                   "Boar"},
+    {"bear",                   "Bear"},
+    {"antylopy",               "Antylopy"},
+    {"antelope",               "Antylopy"},
+    {"crab",                   "Crab"},
+    {"wolf",                   "Wolf"},
+    {"scorpion",               "Scorpion"},
+    {"rattlesnake",            "Colossal Rattle Snake"},
+    {"snake",                  "Snake"},
+    {"deer",                   "Deer"},
+    {"elk",                    "Elk"},
+    {"moose",                  "Moose"},
+    {"buck",                   "Buck"},
+    {"doe",                    "Doe"},
+    {"pig",                    "Boar"},
+    {"cougar",                 "Cougar"},
+    {"lion",                   "Lion"},
+    {"tiger",                  "Tiger"},
+    {"goat",                   "Goat"},
+    {"sheep",                  "Sheep"},
+    {"bird",                   "Bird"},
+    {"turkey",                 "Turkey"},
+    {"duck",                   "Duck"},
+}
+
+-- Returns isAnimal(bool), displayName(string)
+local function LookupAnimal(rawName)
+    local lower = rawName:lower()
+    for _, entry in ipairs(ANIMALS) do
+        if lower:find(entry[1], 1, true) then
+            return true, entry[2]
+        end
+    end
+    return false, nil
+end
+
+-- Cleans a raw name: strips digits, underscores, fixes PascalCase
+local function Clean(raw)
+    local s = tostring(raw or "")
+    s = s:gsub("%s*%b()%s*", "")         -- remove (1) (Clone) etc
+    s = s:gsub("[_%-]+", " ")             -- _ and - → space
+    s = s:gsub("%d+", "")                 -- remove all digits
+    s = s:gsub("(%l)(%u)", "%1 %2")       -- WildBoar → Wild Boar
+    s = s:gsub("(%u+)(%u%l)", "%1 %2")    -- ABCDef → ABC Def
+    s = s:gsub("(%a)([%a]*)", function(f,r) return f:upper()..r:lower() end)
+    s = s:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+    return s ~= "" and s or tostring(raw)
+end
+
+local function GetLabel(model)
+    if not model then return "Unknown" end
+    -- Animal map takes priority
+    local isA, display = LookupAnimal(model.Name)
+    if isA and display then return display end
+    -- Humanoid.DisplayName
+    local hum = GetHum(model)
+    if hum then
+        local dn = hum.DisplayName
+        if dn and dn ~= "" and not dn:match("^%d+$") then
+            return Clean(dn)
+        end
+    end
+    return Clean(model.Name)
+end
+
+-- ─────────────────────────────────────────────────────
+-- REGISTRIES
+-- Animals = wildlife (name in ANIMALS table, or has Animate script, or WalkSpeed>0)
+-- NPCs    = everything else with Humanoid (static shop keepers etc)
+-- PlayerChars = fast lookup for player characters
+-- ─────────────────────────────────────────────────────
+local Animals     = {}
+local PlayerChars = {}
+
+local function RebuildPChars()
+    PlayerChars = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then PlayerChars[p.Character] = true end
+    end
+end
+RebuildPChars()
+
+local function HookPlayer(p)
+    p.CharacterAdded:Connect(function(c)
+        PlayerChars[c] = true
+        Animals[c] = nil
+    end)
+    p.CharacterRemoving:Connect(function(c)
+        PlayerChars[c] = nil
+    end)
+end
+Players.PlayerAdded:Connect(HookPlayer)
+for _, p in ipairs(Players:GetPlayers()) do HookPlayer(p) end
+
+-- Returns true only if the model is a Foresto animal (wildlife).
+-- Shop keepers, quest givers, and any other static NPC return false
+-- and are completely ignored by this script.
+local function IsAnimalModel(model)
+    if not model or not model.Parent then return false end
+    if not model:IsA("Model") then return false end
+    if PlayerChars[model] then return false end
+    local hum = GetHum(model)
+    if not hum then return false end
+    if not GetRoot(model) then return false end
+
+    -- Primary: name matches the Foresto animal list (most reliable)
+    local isA, _ = LookupAnimal(model.Name)
+    if isA then return true end
+
+    -- Secondary: has an Animate script (character-like moving NPC)
+    for _, c in ipairs(model:GetChildren()) do
+        if c.Name == "Animate" and (c:IsA("Script") or c:IsA("LocalScript")) then
+            return true
+        end
+    end
+
+    -- Tertiary: WalkSpeed > 0 (currently walking)
+    if hum.WalkSpeed > 0 then return true end
+
+    -- Everything else (shop keepers, quest givers, static NPCs) → ignored
+    return false
+end
+
+local _nextId = 0
+local ModelId  = {}
+
+local function GetModelId(model)
+    if not ModelId[model] then
+        _nextId = _nextId + 1
+        ModelId[model] = _nextId
+    end
+    return ModelId[model]
+end
+
+local function RegisterModel(model)
+    if not model then return end
+    if Animals[model] or PlayerChars[model] then return end
+    task.delay(0.15, function()
+        if not model or not model.Parent then return end
+        if PlayerChars[model] or Animals[model] then return end
+        if IsAnimalModel(model) then
+            Animals[model] = true
+        end
+        -- Non-animals are simply not registered — ignored completely
+    end)
+end
+
+local function Reclassify(model)
+    if not model or not model.Parent then return end
+    if PlayerChars[model] then return end
+    if IsAnimalModel(model) then
+        Animals[model] = true
+    else
+        Animals[model] = nil  -- demote if it no longer qualifies
+    end
+end
+
+-- Scan existing workspace
+for _, d in ipairs(Workspace:GetDescendants()) do
+    if d:IsA("Model") and not PlayerChars[d] then
+        local isA, _ = LookupAnimal(d.Name)
+        if isA and GetHum(d) and GetRoot(d) then
+            Animals[d] = true
+        else
+            RegisterModel(d)
+        end
+    end
+end
+
+-- FIX: Properly indented DescendantAdded — outer elseif chain is correct,
+-- inner `end` closes only the nested `if m` block, then outer elseifs continue.
+Workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("Model") then
+        if not PlayerChars[d] then
+            local isA, _ = LookupAnimal(d.Name)
+            if isA then
+                task.defer(function()
+                    if d and d.Parent and GetHum(d) and GetRoot(d) then
+                        Animals[d] = true
+                    end
+                end)
+            else
+                RegisterModel(d)
+            end
+        end
+    elseif d:IsA("Humanoid") then
+        local m = d.Parent
+        if m and m:IsA("Model") then
+            RegisterModel(m)
+            d:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+                if m and m.Parent then Reclassify(m) end
+            end)
+        end  -- FIX: properly indented end for `if m and m:IsA("Model")`
+    elseif d.Name == "HumanoidRootPart" and d:IsA("BasePart") then
+        local m = d.Parent
+        if m and m:IsA("Model") then RegisterModel(m) end
+    elseif d.Name == "Animate" and (d:IsA("Script") or d:IsA("LocalScript")) then
+        local m = d.Parent
+        if m and m:IsA("Model") and not PlayerChars[m] then
+            Animals[m] = true
+        end
+    end
+end)
+
+Workspace.DescendantRemoving:Connect(function(d)
+    if d:IsA("Model") then
+        Animals[d] = nil; ModelId[d] = nil
+    end
+end)
+
+task.spawn(function()
+    while task.wait(5) do
+        RebuildPChars()
+        for m in pairs(Animals) do
+            if not m or not m.Parent then Animals[m]=nil; ModelId[m]=nil end
+        end
+    end
+end)
+
+-- ─────────────────────────────────────────────────────
+-- CHAMS ENGINE
+-- ─────────────────────────────────────────────────────
+local CFolder = CoreGui:FindFirstChild("ForestoChams_v8")
+if CFolder then CFolder:Destroy() end
+CFolder        = Instance.new("Folder")
+CFolder.Name   = "ForestoChams_v8"
+CFolder.Parent = CoreGui
+
+local Hlights = {}  -- key -> Highlight
+
+local function GetHL(key, adornee, fill, outline)
+    local hl = Hlights[key]
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.Name   = key
+        hl.Parent = CFolder
+        Hlights[key] = hl
+    end
+    pcall(function()
+        hl.Adornee             = adornee
+        hl.FillColor           = fill
+        hl.OutlineColor        = outline
+        hl.FillTransparency    = S.CFillTrans
+        hl.OutlineTransparency = S.COutTrans
+        hl.DepthMode           = Enum.HighlightDepthMode[S.CDepth]
+                              or Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Enabled             = true
+    end)
+end
+
+local function HideHL(key)
+    local hl = Hlights[key]
+    if hl then pcall(function() hl.Enabled = false end) end
+end
+
+local function KillHL(key)
+    local hl = Hlights[key]
+    if not hl then return end
+    pcall(function() hl:Destroy() end)
+    Hlights[key] = nil
+end
+
+-- ─────────────────────────────────────────────────────
+-- HITBOX EXTENDER ENGINE
+-- FIX: Highlight now adorns the MODEL (not individual parts).
+--      This makes it reliably visible — same approach as Chams.
+--      HitboxHighlights keyed by model instance, 1 highlight per model.
+-- ─────────────────────────────────────────────────────
+local HitboxVisualsFolder = CoreGui:FindFirstChild("ForestoHitboxVisuals")
+if HitboxVisualsFolder then HitboxVisualsFolder:Destroy() end
+HitboxVisualsFolder        = Instance.new("Folder")
+HitboxVisualsFolder.Name   = "ForestoHitboxVisuals"
+HitboxVisualsFolder.Parent = CoreGui
+
+local OriginalSizes    = {}  -- part   -> original Vector3 size
+local HitboxHighlights = {}  -- model  -> Highlight  (FIX: model key, not part key)
+local ExtendedParts    = {}  -- part   -> true
+
+-- Get or create the per-model highlight (model-level adornee = always visible)
+local function GetHitboxHL(model)
+    local hl = HitboxHighlights[model]
+    -- FIX: also recreate if the highlight was destroyed externally (hl.Parent == nil)
+    if not hl or not hl.Parent then
+        if hl then pcall(function() hl:Destroy() end) end
+        hl = Instance.new("Highlight")
+        hl.Adornee             = model   -- FIX: MODEL, not individual BasePart
+        hl.FillColor           = S.HitboxColor
+        hl.OutlineColor        = Color3.fromRGB(255, 255, 255)
+        hl.FillTransparency    = S.HitboxTransparency
+        hl.OutlineTransparency = 0
+        hl.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Enabled             = true
+        hl.Parent              = HitboxVisualsFolder
+        HitboxHighlights[model] = hl
+    else
+        pcall(function()
+            hl.FillColor        = S.HitboxColor
+            hl.FillTransparency = S.HitboxTransparency
+            hl.Enabled          = true
+        end)
+    end
+    return hl
+end
+
+local function HideHitboxHL(model)
+    local hl = HitboxHighlights[model]
+    if hl then pcall(function() hl.Enabled = false end) end
+end
+
+local function KillHitboxHL(model)
+    local hl = HitboxHighlights[model]
+    if not hl then return end
+    pcall(function() hl:Destroy() end)
+    HitboxHighlights[model] = nil
+end
+
+-- Restores a single part's size (no highlight logic here — highlights are model-level now)
+local function RemoveHitboxVisual(part)
+    if not part then return end
+    if OriginalSizes[part] then
+        pcall(function() part.Size = OriginalSizes[part] end)
+        OriginalSizes[part] = nil
+    end
+    ExtendedParts[part] = nil
+end
+
+local function ClearAllHitboxVisuals()
+    -- FIX: iterate a snapshot to avoid modifying table during pairs()
+    local snapshot = {}
+    for model, hl in pairs(HitboxHighlights) do snapshot[model] = hl end
+    for model, hl in pairs(snapshot) do
+        pcall(function() hl:Destroy() end)
+    end
+    HitboxHighlights = {}
+
+    local sizeSnapshot = {}
+    for part, origSize in pairs(OriginalSizes) do sizeSnapshot[part] = origSize end
+    for part, origSize in pairs(sizeSnapshot) do
+        pcall(function() part.Size = origSize end)
+    end
+    OriginalSizes = {}
+    ExtendedParts = {}
+end
+
+local function ProcessHitboxExtender(model, isAnimal)
+    if not model or not model.Parent then return end
+
+    -- Collect parts to extend (Head + Root), dedup if same instance
+    local seen = {}
+    local partsToExtend = {}
+    local head = model:FindFirstChild("Head")
+    local root = GetRoot(model)
+    for _, part in ipairs({head, root}) do
+        if part and part:IsA("BasePart") and not seen[part] then
+            seen[part] = true
+            table.insert(partsToExtend, part)
+        end
+    end
+
+    -- Extend sizes
+    for _, part in ipairs(partsToExtend) do
+        if not OriginalSizes[part] then
+            OriginalSizes[part] = part.Size
+        end
+        pcall(function()
+            part.Size = OriginalSizes[part] * S.HitboxSize
+            ExtendedParts[part] = true
+        end)
+    end
+
+    -- FIX: one model-level highlight — guaranteed to be visible
+    GetHitboxHL(model)
+end
+
+-- Full cleanup for a model: kill highlight + restore all part sizes
+local function CleanupHitboxExtender(model)
+    if not model then return end
+    KillHitboxHL(model)
+    for _, part in pairs(model:GetDescendants()) do
+        if part:IsA("BasePart") then
+            RemoveHitboxVisual(part)
+        end
+    end
+end
+
+-- Connect cleanup when models/parts are removed from workspace
+Workspace.DescendantRemoving:Connect(function(d)
+    if d:IsA("Model") then
+        CleanupHitboxExtender(d)
+    elseif d:IsA("BasePart") then
+        RemoveHitboxVisual(d)
+    end
+end)
+
+-- ─────────────────────────────────────────────────────
+-- DRAWING ESP ENGINE
+-- Each entry has pre-allocated Drawing objects.
+-- Keys use stable integer IDs (never tostring(model)).
+-- ─────────────────────────────────────────────────────
+local Entries = {}  -- key -> { drawings table }
+
+local W  = Color3.fromRGB(255,255,255)
+local DK = Color3.fromRGB(20,20,20)
+local GR = Color3.fromRGB(80,220,60)
+local V2 = Vector2.new
+
+local function L(col, thick)
+    local d=Drawing.new("Line")
+    d.Visible=false; d.Color=col; d.Thickness=thick or 1.5; d.ZIndex=5
+    return d
+end
+local function T(col, sz)
+    local d=Drawing.new("Text")
+    d.Visible=false; d.Color=col; d.Size=sz or 13
+    d.Outline=true; d.Center=true; d.ZIndex=6
+    return d
+end
+
+local function NewEntry(key, col)
+    if Entries[key] then return end
+    Entries[key] = {
+        bT=L(col), bB=L(col), bL=L(col), bR=L(col),
+        tr=L(col,1.2),
+        nm=T(col,13), ds=T(W,11), hpPct=T(GR,11),
+        hpBg=L(DK,5), hpFg=L(GR,3),
+    }
+end
+
+local function HideEntry(key)
+    local e=Entries[key]; if not e then return end
+    e.bT.Visible=false; e.bB.Visible=false; e.bL.Visible=false; e.bR.Visible=false
+    e.tr.Visible=false; e.nm.Visible=false; e.ds.Visible=false
+    e.hpPct.Visible=false; e.hpBg.Visible=false; e.hpFg.Visible=false
+end
+
+local function KillEntry(key)
+    local e=Entries[key]; if not e then return end
+    pcall(function()
+        e.bT:Remove();e.bB:Remove();e.bL:Remove();e.bR:Remove()
+        e.tr:Remove();e.nm:Remove();e.ds:Remove()
+        e.hpPct:Remove();e.hpBg:Remove();e.hpFg:Remove()
+    end)
+    Entries[key]=nil
+end
+
+local function ClearEntries()
+    for k in pairs(Entries) do KillEntry(k) end
+end
+
+local CLEN = 0.22
+
+local function DrawFull(e,L_,R_,T_,B_,col)
+    e.bT.From=V2(L_,T_); e.bT.To=V2(R_,T_); e.bT.Color=col; e.bT.Visible=true
+    e.bB.From=V2(L_,B_); e.bB.To=V2(R_,B_); e.bB.Color=col; e.bB.Visible=true
+    e.bL.From=V2(L_,T_); e.bL.To=V2(L_,B_); e.bL.Color=col; e.bL.Visible=true
+    e.bR.From=V2(R_,T_); e.bR.To=V2(R_,B_); e.bR.Color=col; e.bR.Visible=true
+end
+
+local function DrawCorn(e,L_,R_,T_,B_,col)
+    local cw=(R_-L_)*CLEN; local ch=(B_-T_)*CLEN
+    e.bT.From=V2(L_,T_);     e.bT.To=V2(L_+cw,T_); e.bT.Color=col; e.bT.Visible=true
+    e.bL.From=V2(L_,T_);     e.bL.To=V2(L_,T_+ch); e.bL.Color=col; e.bL.Visible=true
+    e.bB.From=V2(R_-cw,B_);  e.bB.To=V2(R_,B_);    e.bB.Color=col; e.bB.Visible=true
+    e.bR.From=V2(R_,B_-ch);  e.bR.To=V2(R_,B_);   e.bR.Color=col; e.bR.Visible=true
+end
+
+-- c = config table { boxes,corner,names,dist,health,tracer,tsrc }
+local function Render(key, model, hum, label, col, c)
+    local e = Entries[key]
+    if not e then return end
+
+    -- Get screen bounds
+    local bL, bR, bT, bB, cx, wpos = Bounds(model)
+    if not bL then HideEntry(key); return end
+
+    -- Distance check
+    local lroot = GetRoot(LocalPlayer.Character)
+    local dist  = 9999
+    if lroot then
+        dist = math.floor((lroot.Position - wpos).Magnitude)
+    end
+    if dist > S.MaxDist then HideEntry(key); return end
+
+    -- ── Box
+    if c.boxes then
+        if c.corner then DrawCorn(e,bL,bR,bT,bB,col)
+        else              DrawFull(e,bL,bR,bT,bB,col) end
+    else
+        e.bT.Visible=false;e.bB.Visible=false;e.bL.Visible=false;e.bR.Visible=false
+    end
+
+    -- ── Tracer
+    if c.tracer then
+        local cam = GetCam()
+        local src = c.tsrc=="Center" and Mid()
+                 or V2(cam.ViewportSize.X/2, cam.ViewportSize.Y)
+        e.tr.From=src; e.tr.To=V2(cx,bB); e.tr.Color=col; e.tr.Visible=true
+    else e.tr.Visible=false end
+
+    -- ── Name
+    if c.names then
+        e.nm.Text=label; e.nm.Color=col
+        e.nm.Position=V2(cx, bT-16); e.nm.Visible=true
+    else e.nm.Visible=false end
+
+    -- ── Distance
+    if c.dist then
+        e.ds.Text=tostring(dist).."m"
+        e.ds.Position=V2(cx, bB+3); e.ds.Visible=true
+    else e.ds.Visible=false end
+
+    -- ── Health bar
+    if c.health and hum then
+        local maxH = math.max(hum.MaxHealth, 1)
+        local hp   = math.clamp(hum.Health/maxH, 0, 1)
+        local bx   = bL - 7
+        local fY   = bT + (bB-bT)*(1-hp)
+        local hcol = Color3.fromRGB(math.floor(255*(1-hp)), math.floor(255*hp), 0)
+        e.hpBg.From=V2(bx,bT);  e.hpBg.To=V2(bx,bB); e.hpBg.Visible=true
+        e.hpFg.From=V2(bx,fY);  e.hpFg.To=V2(bx,bB); e.hpFg.Color=hcol; e.hpFg.Visible=true
+        e.hpPct.Text=math.floor(hp*100).."%"
+        e.hpPct.Color=hcol; e.hpPct.Position=V2(bx,bT-14); e.hpPct.Visible=true
+    else
+        e.hpBg.Visible=false; e.hpFg.Visible=false; e.hpPct.Visible=false
+    end
+end
+
+-- ─────────────────────────────────────────────────────
+-- FOV CIRCLE
+-- ─────────────────────────────────────────────────────
+local FovCircle = Drawing.new("Circle")
+FovCircle.Thickness=1.5; FovCircle.Color=W
+FovCircle.Filled=false;  FovCircle.NumSides=64
+FovCircle.Radius=S.AimbotFOV; FovCircle.Visible=false
+
+-- ─────────────────────────────────────────────────────
+-- AIMBOT HELPER FUNCTIONS
+-- ─────────────────────────────────────────────────────
+local function AimHeld()
+    local k = S.AimbotKey; if not k then return false end
+    local ok, r = pcall(function()
+        if k.EnumType==Enum.UserInputType then return UserInputService:IsMouseButtonPressed(k) end
+        if k.EnumType==Enum.KeyCode       then return UserInputService:IsKeyDown(k)            end
+        return false
+    end)
+    return ok and r or false
+end
+
+-- Raycast from camera to target part.
+-- Returns true if nothing is blocking the line of sight.
+local RayParams = RaycastParams.new()
+RayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function HasLOS(targetPart)
+    local cam = GetCam()
+    if not cam or not targetPart or not targetPart.Parent then return true end
+
+    -- Exclude the local player's character and the target's own model
+    local exclude = {}
+    if LocalPlayer.Character then table.insert(exclude, LocalPlayer.Character) end
+    local targetModel = targetPart:FindFirstAncestorOfClass("Model")
+    if targetModel then table.insert(exclude, targetModel) end
+    RayParams.FilterDescendantsInstances = exclude
+
+    local origin    = cam.CFrame.Position
+    local direction = targetPart.Position - origin
+
+    local result = Workspace:Raycast(origin, direction, RayParams)
+    -- If nothing was hit, or the hit instance belongs to the target model → clear LOS
+    if not result then return true end
+    if targetModel and result.Instance:IsDescendantOf(targetModel) then return true end
+    return false
+end
+
+local function MakeCands(registry)
+    local list = {}
+    for m in pairs(registry) do
+        if m and m.Parent and IsAlive(m) then
+            local p = m:FindFirstChild(S.AimbotPart) or m:FindFirstChild("Head") or GetRoot(m)
+            if p then table.insert(list, {part=p}) end
+        end
+    end
+    return list
+end
+
+local function PlCands()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and IsAlive(p.Character) then
+            local pt = p.Character:FindFirstChild(S.AimbotPart)
+                    or p.Character:FindFirstChild("Head")
+                    or GetRoot(p.Character)
+            if pt then table.insert(list, {part=pt}) end
+        end
+    end
+    return list
+end
+
+local function FindBest(cands)
+    local best, bd = nil, math.huge
+    local mid = Mid()
+
+    for _, c in ipairs(cands) do
+        local p = c.part
+        local model = p and p.Parent
+
+        if p and p.Parent then
+            local sp, on, dz = W2S(p.Position)
+            if on and dz > 0 then
+                local d = (sp - mid).Magnitude
+                if d < S.AimbotFOV and d < bd then
+                    -- Skip if wall check is on and target is behind a wall
+                    if S.WallCheck and not HasLOS(p) then continue end
+                    bd=d; best=p
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+local function SmoothAim(part)
+    if not part or not part.Parent then return end
+    local cam = GetCam(); if not cam then return end
+    pcall(function()
+        local dir  = (part.Position - cam.CFrame.Position).Unit
+        local goal = CFrame.new(cam.CFrame.Position, cam.CFrame.Position + dir)
+        cam.CFrame = cam.CFrame:Lerp(goal, S.AimbotSmooth)
+    end)
+end
+
+-- ─────────────────────────────────────────────────────
+-- MAIN LOOP
+-- ─────────────────────────────────────────────────────
+local frame      = 0
+local prevAnK   = {}
+local prevPlK   = {}
+
+RunService.RenderStepped:Connect(function()
+    frame=frame+1
+
+    -- FOV circle
+    FovCircle.Position=Mid()
+    FovCircle.Radius=S.AimbotFOV
+    FovCircle.Visible=S.ShowFOV and (S.AnimalAimbot or S.PlayerAimbot)
+
+    -- Aimbot (every frame for smooth tracking)
+    if AimHeld() then
+        local anC=S.AnimalAimbot and MakeCands(Animals) or {}
+        local plC=S.PlayerAimbot and PlCands()          or {}
+
+        local targetPart
+
+        if S.AimbotPriority=="Animal" then
+            targetPart=FindBest(anC)
+            if not targetPart then targetPart=FindBest(plC) end
+        elseif S.AimbotPriority=="Player" then
+            targetPart=FindBest(plC)
+            if not targetPart then targetPart=FindBest(anC) end
+        else
+            local m={}
+            for _,c in ipairs(anC) do m[#m+1]=c end
+            for _,c in ipairs(plC) do m[#m+1]=c end
+            targetPart=FindBest(m)
+        end
+
+        SmoothAim(targetPart)
+    end
+
+    -- ESP throttle
+    if frame % math.max(S.ESPRate,1) ~=0 then return end
+
+    -- cfg tables
+    local aC={boxes=S.ABoxes,corner=S.ACorner,names=S.ANames,dist=S.ADist,health=S.AHealth,tracer=S.ATracer,tsrc=S.ATSrc}
+    local pC={boxes=S.PBoxes,corner=S.PCorner,names=S.PNames,dist=S.PDist,health=S.PHealth,tracer=S.PTracer,tsrc=S.PTSrc}
+
+    -- ── ANIMAL ESP (Animals registry ONLY)
+    local newAK={}
+    for model in pairs(Animals) do
+        if model and model.Parent then
+            local hum=GetHum(model)
+            if hum and hum.Health>0 then
+                local id=GetModelId(model)
+                local key="an"..id
+                newAK[key]=true
+
+                if S.AnimalESP then
+                    NewEntry(key,S.AColor)
+                    Render(key,model,hum,GetLabel(model),S.AColor,aC)
+                else HideEntry(key) end
+
+                if S.AnimalChams then GetHL("ch"..key,model,S.ACFill,S.ACOut)
+                else                  HideHL("ch"..key) end
+
+                -- Hitbox extender for animals
+                if S.HitboxExtender and (S.HitboxTarget == "Animals" or S.HitboxTarget == "Both") then
+                    ProcessHitboxExtender(model, true)
+                else
+                    HideHitboxHL(model)
+                end
+            end
+        end
+    end
+    for k in pairs(prevAnK) do
+        if not newAK[k] then KillEntry(k); KillHL("ch"..k) end
+    end
+    prevAnK=newAK
+
+    -- ── PLAYER ESP
+    local newPK={}
+    for _,p in ipairs(Players:GetPlayers()) do
+        if p~=LocalPlayer then
+            local char=p.Character
+            local key="pl"..tostring(p.UserId)
+            newPK[key]=true
+
+            if char and IsAlive(char) then
+                if S.PlayerESP then
+                    NewEntry(key,S.PColor)
+                    local dn=(p.DisplayName~="" and p.DisplayName) or p.Name
+                    Render(key,char,GetHum(char),dn,S.PColor,pC)
+                else HideEntry(key) end
+
+                if S.PlayerChams then GetHL("ch"..key,char,S.PCFill,S.PCOut)
+                else                  HideHL("ch"..key) end
+
+                -- Hitbox extender for players
+                if S.HitboxExtender and (S.HitboxTarget == "Players" or S.HitboxTarget == "Both") then
+                    ProcessHitboxExtender(char, false)
+                else
+                    HideHitboxHL(char)
+                end
+            else
+                HideEntry(key); HideHL("ch"..key)
+                -- Cleanup hitboxes for dead/missing players
+                if char then
+                    CleanupHitboxExtender(char)
+                end
+            end
+        end
+    end
+    for k in pairs(prevPlK) do
+        if not newPK[k] then KillEntry(k); KillHL("ch"..k) end
+    end
+    prevPlK=newPK
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+    local key="pl"..tostring(p.UserId)
+    KillEntry(key); KillHL("ch"..key)
+    prevPlK[key]=nil
+
+    -- Cleanup hitboxes for removed player
+    if p.Character then
+        CleanupHitboxExtender(p.Character)
+    end
+end)
+
+-- ─────────────────────────────────────────────────────
+-- RAYFIELD UI
+-- ─────────────────────────────────────────────────────
+local Win = Rayfield:CreateWindow({
+    Name = "Foresto Script",
+    Icon = 0,
+    LoadingTitle = "Foresto Script",
+    LoadingSubtitle = "v9 — Clean Edition",
+    Theme = "DarkBlue",
+    DisableRayfieldPrompts = false,
+    DisableBuildWarnings = false,
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = "ForestoV8",
+        FileName = "Config"
+    },
+    KeySystem = true, -- Enable the key system
+    KeySettings = {
+        Title = "Foresto Script Key",
+        Subtitle = "Enter the key to unlock the script",
+        Note = "YOW🤑",
+        FileName = "ForestoKey",
+        SaveKey = true,
+        GrabKeyFromSite = false,
+        Key = "far3st0_!@495" -- Replace "YourKeyHere" with your actual key
+    }
+})
+
+-- AIMBOT TAB
+local TAim=Win:CreateTab("Aimbot",4483362458)
+TAim:CreateSection("Targets")
+TAim:CreateToggle({Name="Animal Aimbot",CurrentValue=false,Flag="AnimalAimbot",Callback=function(v)S.AnimalAimbot=v end})
+TAim:CreateToggle({Name="Player Aimbot",CurrentValue=false,Flag="PlayerAimbot",Callback=function(v)S.PlayerAimbot=v end})
+TAim:CreateDropdown({Name="Priority",Options={"Closest","Animal","Player"},CurrentOption={"Closest"},MultipleOptions=false,Flag="AimbotPriority",Callback=function(v)S.AimbotPriority=v[1]or"Closest"end})
+TAim:CreateSection("Settings")
+TAim:CreateSlider({Name="FOV Radius",Range={10,600},Increment=5,Suffix=" px",CurrentValue=S.AimbotFOV,Flag="AimbotFOV",Callback=function(v)S.AimbotFOV=v end})
+TAim:CreateSlider({Name="Smoothing",Range={1,100},Increment=1,Suffix="%",CurrentValue=math.floor(S.AimbotSmooth*100),Flag="AimbotSmooth",Callback=function(v)S.AimbotSmooth=v/100 end})
+TAim:CreateDropdown({Name="Target Part",Options={"Head","HumanoidRootPart","UpperTorso","Torso"},CurrentOption={"Head"},MultipleOptions=false,Flag="AimbotPart",Callback=function(v)S.AimbotPart=v[1]or"Head"end})
+TAim:CreateDropdown({Name="Aim Key",Options={"Right Click (RMB)","Left Click (LMB)","Q","E","LeftShift"},CurrentOption={"Right Click (RMB)"},MultipleOptions=false,Flag="AimbotKey",Callback=function(v)
+    local m={["Right Click (RMB)"]=Enum.UserInputType.MouseButton2,["Left Click (LMB)"]=Enum.UserInputType.MouseButton1,Q=Enum.KeyCode.Q,E=Enum.KeyCode.E,LeftShift=Enum.KeyCode.LeftShift}
+    S.AimbotKey=m[v[1]]or Enum.UserInputType.MouseButton2
+end})
+TAim:CreateToggle({Name="Show FOV Circle",CurrentValue=true,Flag="ShowFOV",Callback=function(v)S.ShowFOV=v end})
+TAim:CreateToggle({Name="Wall Check (LOS Only)",CurrentValue=false,Flag="WallCheck",Callback=function(v)S.WallCheck=v end})
+
+-- ESP TAB (Animal + Player combined)
+local TEsp=Win:CreateTab("ESP",4483362458)
+
+TEsp:CreateSection("Animal ESP")
+TEsp:CreateToggle({Name="Animal ESP",CurrentValue=false,Flag="AnimalESP",Callback=function(v)S.AnimalESP=v;if not v then for k in pairs(prevAnK)do HideEntry(k)end end end})
+TEsp:CreateToggle({Name="Show Box",CurrentValue=true,Flag="ABoxes",Callback=function(v)S.ABoxes=v end})
+TEsp:CreateToggle({Name="Corner Style",CurrentValue=false,Flag="ACorner",Callback=function(v)S.ACorner=v end})
+TEsp:CreateToggle({Name="Show Name",CurrentValue=true,Flag="ANames",Callback=function(v)S.ANames=v end})
+TEsp:CreateToggle({Name="Show Distance",CurrentValue=true,Flag="ADist",Callback=function(v)S.ADist=v end})
+TEsp:CreateToggle({Name="Show Health Bar",CurrentValue=true,Flag="AHealth",Callback=function(v)S.AHealth=v end})
+TEsp:CreateToggle({Name="Tracer Line",CurrentValue=false,Flag="ATracer",Callback=function(v)S.ATracer=v end})
+TEsp:CreateDropdown({Name="Animal Tracer Origin",Options={"Bottom","Center"},CurrentOption={"Bottom"},MultipleOptions=false,Flag="ATSrc",Callback=function(v)S.ATSrc=v[1]or"Bottom"end})
+
+TEsp:CreateSection("Player ESP")
+TEsp:CreateToggle({Name="Player ESP",CurrentValue=false,Flag="PlayerESP",Callback=function(v)S.PlayerESP=v;if not v then for k in pairs(prevPlK)do HideEntry(k)end end end})
+TEsp:CreateToggle({Name="Show Box",CurrentValue=true,Flag="PBoxes",Callback=function(v)S.PBoxes=v end})
+TEsp:CreateToggle({Name="Corner Style",CurrentValue=false,Flag="PCorner",Callback=function(v)S.PCorner=v end})
+TEsp:CreateToggle({Name="Show Name",CurrentValue=true,Flag="PNames",Callback=function(v)S.PNames=v end})
+TEsp:CreateToggle({Name="Show Distance",CurrentValue=true,Flag="PDist",Callback=function(v)S.PDist=v end})
+TEsp:CreateToggle({Name="Show Health Bar",CurrentValue=true,Flag="PHealth",Callback=function(v)S.PHealth=v end})
+TEsp:CreateToggle({Name="Tracer Line",CurrentValue=false,Flag="PTracer",Callback=function(v)S.PTracer=v end})
+TEsp:CreateDropdown({Name="Player Tracer Origin",Options={"Bottom","Center"},CurrentOption={"Bottom"},MultipleOptions=false,Flag="PTSrc",Callback=function(v)S.PTSrc=v[1]or"Bottom"end})
+
+TEsp:CreateSection("Visuals")
+
+TEsp:CreateToggle({Name="No Fog",CurrentValue=false,Flag="NoFog",Callback=function(v)
+    local Lighting=game:GetService("Lighting")
+    if v then pcall(function()
+            Lighting.FogEnd=100000 Lighting.FogStart=99999
+            for _,obj in ipairs(Lighting:GetChildren())do if obj:IsA("Atmosphere")then obj.Density=0 obj.Haze=0 obj.Glare=0 obj.Offset=0 end end
+        end)
+    else pcall(function()
+            Lighting.FogEnd=100000 Lighting.FogStart=0
+            for _,obj in ipairs(Lighting:GetChildren())do if obj:IsA("Atmosphere")then obj.Density=0.395 obj.Haze=0 obj.Glare=0 obj.Offset=0 end end
+        end)end
+end})
+
+TEsp:CreateToggle({Name="Loop Fullbright",CurrentValue=false,Flag="LoopFB",Callback=function(v)
+    if v then if _G.FBConn then _G.FBConn:Disconnect()end local Lighting=game:GetService("Lighting")
+        _G.FBConn=game:GetService("RunService").RenderStepped:Connect(function()
+            pcall(function()
+                Lighting.Brightness=2 Lighting.ClockTime=14 Lighting.FogEnd=100000 Lighting.FogStart=0 Lighting.GlobalShadows=false Lighting.Ambient=Color3.fromRGB(178,178,178) Lighting.OutdoorAmbient=Color3.fromRGB(178,178,178)
+                for _,obj in ipairs(Lighting:GetChildren())do if obj:IsA("Atmosphere")then obj.Density=0 obj.Haze=0 obj.Glare=0 elseif obj:IsA("BloomEffect")or obj:IsA("SunRaysEffect")or obj:IsA("ColorCorrectionEffect")or obj:IsA("DepthOfFieldEffect")then obj.Enabled=false end end
+            end)
+        end)
+    else if _G.FBConn then _G.FBConn:Disconnect() _G.FBConn=nil end end
+end})
+
+-- HITBOX EXTENDER TAB
+local THitbox=Win:CreateTab("Hitbox",4483362458)
+THitbox:CreateSection("Hitbox Extender")
+THitbox:CreateToggle({
+    Name="Enable Hitbox Extender",
+    CurrentValue=false,
+    Flag="HitboxExtender",
+    Callback=function(v)
+        S.HitboxExtender=v
+        if not v then
+            ClearAllHitboxVisuals()
+            Rayfield:Notify({Title="Hitbox Disabled",Content="All hitbox visuals removed and sizes restored.",Duration=3})
+        else
+            Rayfield:Notify({Title="Hitbox Enabled",Content="Hitboxes will be enlarged for easier shooting.",Duration=3})
+        end
+    end
+})
+
+THitbox:CreateDropdown({
+    Name="Target Type",
+    Options={"Both","Animals","Players"},
+    CurrentOption={"Both"},
+    MultipleOptions=false,
+    Flag="HitboxTarget",
+    Callback=function(v)
+        S.HitboxTarget=v[1]or"Both"
+        ClearAllHitboxVisuals()
+        Rayfield:Notify({Title="Target Type Changed",Content="Hitbox target set to: " .. S.HitboxTarget,Duration=3})
+    end
+})
+
+THitbox:CreateColorPicker({
+    Name="Hitbox Visual Color",
+    Color=S.HitboxColor,
+    Flag="HitboxColor",
+    Callback=function(v)
+        S.HitboxColor=v
+        -- Update all existing model highlights
+        for model, hl in pairs(HitboxHighlights) do
+            if hl and hl.Parent then
+                pcall(function()
+                    hl.FillColor = v
+                end)
+            end
+        end
+    end
+})
+
+THitbox:CreateSlider({
+    Name="Hitbox Size Multiplier",
+    Range={1,5},
+    Increment=0.1,
+    Suffix="x",
+    CurrentValue=S.HitboxSize,
+    Flag="HitboxSize",
+    Callback=function(v)
+        S.HitboxSize=v
+        -- Update sizes for all extended parts
+        for part, originalSize in pairs(OriginalSizes) do
+            if part and part.Parent then
+                pcall(function()
+                    local newSize = originalSize * v
+                    part.Size = newSize
+                end)
+            end
+        end
+        Rayfield:Notify({Title="Hitbox Size Updated",Content="Hitbox size set to " .. v .. "x",Duration=3})
+    end
+})
+
+THitbox:CreateSlider({
+    Name="Visual Transparency",
+    Range={0,100},
+    Increment=5,
+    Suffix="%",
+    CurrentValue=math.floor(S.HitboxTransparency*100),
+    Flag="HitboxTransparency",
+    Callback=function(v)
+        S.HitboxTransparency=v/100
+        -- Update all existing model highlights
+        for model, hl in pairs(HitboxHighlights) do
+            if hl and hl.Parent then
+                pcall(function()
+                    hl.FillTransparency = S.HitboxTransparency
+                end)
+            end
+        end
+    end
+})
+
+THitbox:CreateSection("Info")
+THitbox:CreateLabel("Enlarges Head and HumanoidRootPart for easier hitting")
+THitbox:CreateLabel("Highlight covers the entire model — always visible")
+THitbox:CreateLabel("Set transparency to 0 for solid color, 1 for invisible")
+
+-- CHAMS TAB
+local TCh=Win:CreateTab("Chams",4483362458)
+TCh:CreateSection("Animal Chams")
+TCh:CreateToggle({Name="Animal Chams",CurrentValue=false,Flag="AnimalChams",Callback=function(v)S.AnimalChams=v;if not v then for k in pairs(prevAnK)do HideHL("ch"..k)end end end})
+TCh:CreateSection("Player Chams")
+TCh:CreateToggle({Name="Player Chams",CurrentValue=false,Flag="PlayerChams",Callback=function(v)S.PlayerChams=v;if not v then for k in pairs(prevPlK)do HideHL("ch"..k)end end end})
+TCh:CreateSection("Settings")
+TCh:CreateSlider({Name="Fill Transparency",Range={0,100},Increment=5,Suffix="%",CurrentValue=math.floor(S.CFillTrans*100),Flag="CFillTrans",
+    Callback=function(v)S.CFillTrans=v/100;for _,hl in pairs(Hlights)do pcall(function()hl.FillTransparency=S.CFillTrans end)end end})
+TCh:CreateSlider({Name="Outline Transparency",Range={0,100},Increment=5,Suffix="%",CurrentValue=math.floor(S.COutTrans*100),Flag="COutTrans",
+    Callback=function(v)S.COutTrans=v/100;for _,hl in pairs(Hlights)do pcall(function()hl.OutlineTransparency=S.COutTrans end)end end})
+TCh:CreateDropdown({Name="Depth Mode",Options={"AlwaysOnTop","Occluded"},CurrentOption={"AlwaysOnTop"},MultipleOptions=false,Flag="CDepth",
+    Callback=function(v)
+        S.CDepth=v[1]or"AlwaysOnTop"
+        local dm=Enum.HighlightDepthMode[S.CDepth]or Enum.HighlightDepthMode.AlwaysOnTop for _,hl in pairs(Hlights)do pcall(function()hl.DepthMode=dm end)end
+    end})
+TCh:CreateSection("Info")
+TCh:CreateLabel("AlwaysOnTop=visible through walls")
+TCh:CreateLabel("Fill 100%=outline-only wallhack")
+
+-- TELEPORT TAB
+local TTp=Win:CreateTab("Teleport",4483362458)
+
+-- Helper: teleport local character safely
+local function TeleportTo(pos)
+    local char=LocalPlayer.Character if not char then return end local root=char:FindFirstChild("HumanoidRootPart")if not root then return end pcall(function()root.CFrame=CFrame.new(pos+Vector3.new(0,3,0))end)
+end
+
+TTp:CreateSection("Teleport to NPC")
+TTp:CreateButton({Name="Refresh NPC List",Callback=function()
+    _G.ForestoNPCList={} for _,d in ipairs(Workspace:GetDescendants())do if d:IsA("Model")and not PlayerChars[d]and not Animals[d]then local hum=GetHum(d)local root=GetRoot(d)if hum and root then table.insert(_G.ForestoNPCList,d)end end end local count=#(_G.ForestoNPCList or{})
+    Rayfield:Notify({Title="NPC List Refreshed",Content=count.." NPCs found.",Duration=3,Image=4483362458})
+end})
+
+TTp:CreateButton({Name="Teleport to Nearest NPC",Callback=function()
+    local char=LocalPlayer.Character local myRoot=char and GetRoot(char)if not myRoot then return end local bestModel,bestDist=nil,math.huge for _,d in ipairs(Workspace:GetDescendants())do if d:IsA("Model")and not PlayerChars[d]and not Animals[d]then local hum=GetHum(d)local root=GetRoot(d)if hum and root then local dist=(myRoot.Position-root.Position).Magnitude if dist<bestDist then bestDist=dist bestModel=root end end end end if bestModel then TeleportTo(bestModel.Position)Rayfield:Notify({Title="Teleported",Content="Teleported to nearest NPC.",Duration=3,Image=4483362458})else Rayfield:Notify({Title="No NPC Found",Content="No NPCs detected nearby.",Duration=3,Image=4483362458})end
+end})
+
+TTp:CreateButton({Name="Teleport to Nearest Animal",Callback=function()
+    local char=LocalPlayer.Character local myRoot=char and GetRoot(char)if not myRoot then return end local bestPart,bestDist=nil,math.huge for model in pairs(Animals)do if model and model.Parent then local root=GetRoot(model)if root then local dist=(myRoot.Position-root.Position).Magnitude if dist<bestDist then bestDist=dist bestPart=root end end end end if bestPart then TeleportTo(bestPart.Position)Rayfield:Notify({Title="Teleported",Content="Teleported to nearest animal.",Duration=3,Image=4483362458})else Rayfield:Notify({Title="No Animal Found",Content="No animals detected.",Duration=3,Image=4483362458})end
+end})
+
+TTp:CreateButton({Name="Teleport to Nearest Player",Callback=function()
+    local char=LocalPlayer.Character local myRoot=char and GetRoot(char)if not myRoot then return end local bestPos,bestDist,bestName=nil,math.huge,""for _,p in ipairs(Players:GetPlayers())do if p~=LocalPlayer and p.Character then local root=GetRoot(p.Character)if root then local dist=(myRoot.Position-root.Position).Magnitude if dist<bestDist then bestDist=dist bestPos=root.Position bestName=p.Name end end end end if bestPos then TeleportTo(bestPos)Rayfield:Notify({Title="Teleported",Content="Teleported to "..bestName,Duration=3,Image=4483362458})else Rayfield:Notify({Title="No Player Found",Content="No other players found.",Duration=3,Image=4483362458})end
+end})
+
+TTp:CreateSection("Teleport to Places")
+local PLACES={
+    {name="Spawn",pos=Vector3.new(0,5,0)},
+    {name="Miner's Camp",pos=Vector3.new(-701,39,-177)},
+    {name="Scorpion Nest",pos=Vector3.new(-2326,47,-313)},
+    {name="Desert",pos=Vector3.new(-1554,42,411)},
+    {name="Snow Biome",pos=Vector3.new(1805,39,-760)},
+    {name="Cave",pos=Vector3.new(-1068,3,609)},
+    {name="Swamp",pos=Vector3.new(856,8,737)},
+    {name="Sunken Cave",pos=Vector3.new(-1732,-40,856)},
+    {name="Birch Land",pos=Vector3.new(403,3,-1439)},
+    {name="Forest Camp",pos=Vector3.new(-51,4,22)},
+    {name="The Void Orb",pos=Vector3.new(2138,45,-1769)},
+    {name="King's Crown",pos=Vector3.new(-1136,3,-1991)},
+}
+for _,place in ipairs(PLACES)do local p=place TTp:CreateButton({Name="→ "..p.name,Callback=function()TeleportTo(p.pos)Rayfield:Notify({Title="Teleported",Content="Moved to "..p.name,Duration=3,Image=4483362458})end})end
+
+-- MISC TAB
+local TMisc=Win:CreateTab("Misc",4483362458)
+TMisc:CreateSection("Distance & Rate")
+TMisc:CreateSlider({Name="Max ESP Distance",Range={100,5000},Increment=100,Suffix=" m",CurrentValue=S.MaxDist,Flag="MaxDist",Callback=function(v)S.MaxDist=v end})
+TMisc:CreateSlider({Name="Update Every N Frames",Range={1,8},Increment=1,Suffix="f",CurrentValue=S.ESPRate,Flag="ESPRate",Callback=function(v)S.ESPRate=v end})
+TMisc:CreateSection("Actions")
+TMisc:CreateButton({Name="Re-Scan Animals",Callback=function()
+    Animals={};ModelId={}for _,d in ipairs(Workspace:GetDescendants())do if d:IsA("Model")and not PlayerChars[d]then local isA,_=LookupAnimal(d.Name)if isA and GetHum(d)and GetRoot(d)then Animals[d]=true else RegisterModel(d)end end end task.delay(0.5,function()local na=0 for _ in pairs(Animals)do na=na+1 end Rayfield:Notify({Title="Re-Scanned",Content=na.." animals found.",Duration=4,Image=4483362458})end)
+end})
+TMisc:CreateButton({Name="Clear All ESP",Callback=function()
+    ClearEntries();prevAnK={};prevPlK={}Rayfield:Notify({Title="ESP Cleared",Content="All drawings removed.",Duration=3,Image=4483362458})
+end})
+TMisc:CreateButton({Name="Clear All Chams",Callback=function()
+    for k in pairs(Hlights)do KillHL(k)end Rayfield:Notify({Title="Chams Cleared",Content="All highlights removed.",Duration=3,Image=4483362458})
+end})
+TMisc:CreateButton({Name="Clear All Hitboxes",Callback=function()
+    ClearAllHitboxVisuals()
+    Rayfield:Notify({Title="Hitboxes Cleared",Content="All hitbox visuals removed and sizes restored.",Duration=3,Image=4483362458})
+end})
+TMisc:CreateButton({Name="Disable Everything",Callback=function()
+    S.AnimalAimbot=false;S.PlayerAimbot=false S.AnimalESP=false;S.PlayerESP=false S.AnimalChams=false;S.PlayerChams=false S.HitboxExtender=false FovCircle.Visible=false for k in pairs(Entries)do HideEntry(k)end for _,hl in pairs(Hlights)do pcall(function()hl.Enabled=false end)end ClearAllHitboxVisuals() Rayfield:Notify({Title="All Off",Content="Everything disabled.",Duration=3,Image=4483362458})
+end})
+
+-- ─────────────────────────────────────────────────────
+-- LOAD CONFIG & BOOT
+-- ─────────────────────────────────────────────────────
+Rayfield:LoadConfiguration()
+Rayfield:Notify({Title="Foresto Script v9",Content="Hitbox Extender + ESP ready! Enable in respective tabs.",Duration=5,Image=4483362458})
